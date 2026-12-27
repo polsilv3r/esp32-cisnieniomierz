@@ -72,10 +72,11 @@ więc po zmianie progów zmieni się też ocena starych wyników. W razie niepok
 - **Dotyk:** przesunięcie palcem w lewo = starsze wyniki, w prawo = nowsze.
   Dotknięcie prawej trzeciej ekranu = starsze, lewej = nowsze, środka = wróć do najnowszych.
   Po nowym pomiarze lub po minucie bez dotyku lista wraca do najnowszych.
-- **Przycisk BOOT (krótko):** obraca ekran 1 ↔ 3. Płytka restartuje się, wybór jest zapamiętany.
+- **Przycisk BOOT:** krótkie naciśnięcie wraca do najnowszych wyników; długie (≥1,5 s) obraca ekran 1 ↔ 3 (płytka restartuje się, wybór jest zapamiętany).
 - **Monitor portu** (tylko przez USB, 115200 baud):
   - `t` – dodaj sztuczny wynik (test)
-  - `c` – wyczyść całą historię
+  - `c` – wyczyść całą historię (trzeba wysłać dwa razy w ciągu 5 s)
+  - `r` – zapomnij zapamiętany ciśnieniomierz (następne połączenie zapisze nowy)
   - `d` – włącz/wyłącz podgląd współrzędnych dotyku
 
 ## 6. Strona WWW
@@ -139,7 +140,19 @@ Przed pierwszym wgraniem wykonano kopię całego flasha (16 MB) narzędziem espt
 Przywrócenie: to samo narzędzie, adres `0x0`, wybierz plik kopii, **PROGRAM**.
 Zachowaj plik kopii z folderu Pobrane.
 
-## 12. Możliwe rozszerzenia (nie zrobione)
+## 12. Zmiany w v2
+
+- Wyniki z BLE trafiają do kolejki — kilka pomiarów pod rząd nie nadpisze się nawzajem.
+- Walidacja wartości i daty; gdy ciśnieniomierz nie wyśle daty albo ma źle ustawiony
+  zegar, płytka używa czasu z internetu (NTP, strefa Polski). Obsługiwana jest też
+  jednostka kPa i status pomiaru (luźny mankiet, ruch, nieregularne tętno — w Monitorze portu).
+- Płytka łączy się tylko z zapamiętanym ciśnieniomierzem (pierwsze połączenie go zapisuje,
+  reset poleceniem `r` w Monitorze portu).
+- BOOT: krótkie naciśnięcie = najnowsze wyniki, długie = obrót ekranu.
+  Czyszczenie historii wymaga dwukrotnego `c`.
+- Po przerwie w Wi-Fi płytka sama próbuje się połączyć i odświeża nazwę `.local`.
+- Format pliku z wynikami bez zmian — historia z v1 zostaje.
+
+## 13. Możliwe rozszerzenia (nie zrobione)
 
 - Wysyłanie wyników na Telegram lub e-mail
-- Ustawianie zegara płytki z internetu (dziś data pochodzi z ciśnieniomierza)

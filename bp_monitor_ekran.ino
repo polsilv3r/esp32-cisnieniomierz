@@ -12,6 +12,9 @@
 #include <Wire.h>
 #include "esp_lcd_touch_axs5106l.h"
 #include <math.h>
+#include <time.h>
+
+#define FW_VERSION "v2"
 
 // ================= USTAWIENIA =================
 const char* WIFI_SSID = "WPISZ_NAZWE_SIECI";   // siec 2,4 GHz
@@ -210,8 +213,9 @@ const char* TMP_PATH  = "/tmp.txt";
 static BLEUUID bpService((uint16_t)0x1810);
 static BLEUUID bpMeasurement((uint16_t)0x2A35);
 
-Reading pending;
-volatile bool hasNew = false;
+// Kolejka wynikow z BLE do loop(): kilka wynikow pod rzad nie nadpisze sie nawzajem
+QueueHandle_t readingQueue = nullptr;
+volatile uint32_t droppedReadings = 0;
 
 BLEScan* scan;
 BLEClient* client = nullptr;
@@ -253,13 +257,52 @@ float sfloat(uint16_t raw) {
   return mant * powf(10.0f, ex);
 }
 
-// Wywolywane przez BLE - tylko kopiuje dane, zapis robi loop()
+// SFLOAT: wartosci specjalne (NaN, NRes, +inf, -inf) oznaczaja brak danej
+bool sfloatValid(uint16_t raw) {
+  uint16_t mant = raw & 0x0FFF;
+  return !(mant == 0x07FF || mant == 0x0800 || mant == 0x07FE || mant == 0x0802);
+}
+
+bool validTimestamp(const Reading& r) {
+  return r.year >= 2024 && r.year <= 2100 &&
+         r.month >= 1 && r.month <= 12 && r.day >= 1 && r.day <= 31 &&
+         r.hour <= 23 && r.minute <= 59 && r.second <= 60;
+}
+
+// Zapasowy czas z NTP, gdy cisnieniomierz nie wyslal daty albo ma zle ustawiony zegar
+bool fillFromNtp(Reading& r) {
+  struct tm tmv;
+  if (!getLocalTime(&tmv, 0)) return false;
+  if (tmv.tm_year + 1900 < 2024) return false;
+  r.year = tmv.tm_year + 1900;
+  r.month = tmv.tm_mon + 1;
+  r.day = tmv.tm_mday;
+  r.hour = tmv.tm_hour;
+  r.minute = tmv.tm_min;
+  r.second = tmv.tm_sec;
+  return true;
+}
+
+// Wywolywane przez BLE - tylko parsuje i wrzuca do kolejki, zapis robi loop()
 void onData(BLERemoteCharacteristic* c, uint8_t* d, size_t len, bool isNotify) {
   if (len < 7) return;
   uint8_t flags = d[0];
+  uint16_t rawSys = d[1] | (d[2] << 8);
+  uint16_t rawDia = d[3] | (d[4] << 8);
+  if (!sfloatValid(rawSys) || !sfloatValid(rawDia)) return;
+  float sys = sfloat(rawSys);
+  float dia = sfloat(rawDia);
+  if (flags & 0x01) {           // jednostka kPa zamiast mmHg
+    sys *= 7.50062f;
+    dia *= 7.50062f;
+  }
   Reading r = {};
-  r.sys = (uint16_t)roundf(sfloat(d[1] | (d[2] << 8)));
-  r.dia = (uint16_t)roundf(sfloat(d[3] | (d[4] << 8)));
+  r.sys = (uint16_t)roundf(sys);
+  r.dia = (uint16_t)roundf(dia);
+  if (r.sys < 40 || r.sys > 300 || r.dia < 20 || r.dia > 200 || r.dia >= r.sys) {
+    Serial.printf("Odrzucony wynik poza zakresem: %u/%u\n", r.sys, r.dia);
+    return;
+  }
   size_t i = 7;
   if ((flags & 0x02) && len >= i + 7) {
     r.year = d[i] | (d[i + 1] << 8);
@@ -271,10 +314,22 @@ void onData(BLERemoteCharacteristic* c, uint8_t* d, size_t len, bool isNotify) {
     i += 7;
   }
   if ((flags & 0x04) && len >= i + 2) {
-    r.pulse = (uint16_t)roundf(sfloat(d[i] | (d[i + 1] << 8)));
+    uint16_t rawPulse = d[i] | (d[i + 1] << 8);
+    if (sfloatValid(rawPulse)) r.pulse = (uint16_t)roundf(sfloat(rawPulse));
+    if (r.pulse > 250) r.pulse = 0;
+    i += 2;
   }
-  pending = r;
-  hasNew = true;
+  if (flags & 0x08) i += 1;     // User ID - pomijamy
+  if ((flags & 0x10) && len >= i + 2) {
+    uint16_t status = d[i] | (d[i + 1] << 8);
+    if (status & 0x0001) Serial.println("Status: ruch ciala podczas pomiaru");
+    if (status & 0x0002) Serial.println("Status: mankiet za luzno");
+    if (status & 0x0004) Serial.println("Status: nieregularne tetno");
+    if (status & 0x0008) Serial.println("Status: tetno poza zakresem");
+    if (status & 0x0010) Serial.println("Status: zla pozycja ciala");
+  }
+  if (!validTimestamp(r)) fillFromNtp(r);   // bez daty z urzadzenia: czas z NTP, jesli jest
+  if (readingQueue && xQueueSend(readingQueue, &r, 0) != pdTRUE) droppedReadings++;
 }
 
 // ---------- zapis w pliku ----------
@@ -342,17 +397,27 @@ bool addReading(const Reading& r) {
   char line[REC_LEN + 1];
   formatRecord(r, line);
 
-  // odrzuc duplikat (porownanie z ostatnimi 20 wpisami)
-  char other[REC_LEN + 1];
+  // odrzuc duplikat: ostatnie 20 wpisow czytane jednym otwarciem pliku
   uint32_t total = recordCount();
-  for (uint32_t i = 0; i < 20 && i < total; i++) {
-    if (readRecord(i, other) && memcmp(other, line, REC_LEN) == 0) return false;
+  if (total > 0) {
+    File f = FFat.open(FILE_PATH, "r");
+    if (f) {
+      uint32_t check = total < 20 ? total : 20;
+      f.seek((size_t)(total - check) * REC_LEN);
+      char buf[20 * REC_LEN];
+      size_t got = f.read((uint8_t*)buf, (size_t)check * REC_LEN);
+      f.close();
+      for (size_t off = 0; off + REC_LEN <= got; off += REC_LEN) {
+        if (memcmp(buf + off, line, REC_LEN) == 0) return false;
+      }
+    }
   }
 
   File f = FFat.open(FILE_PATH, "a");
   if (!f) return false;
-  f.write((const uint8_t*)line, REC_LEN);
+  size_t written = f.write((const uint8_t*)line, REC_LEN);
   f.close();
+  if (written != REC_LEN) return false;
 
   if (total + 1 > MAX_STORED) rewriteKeep(MAX_STORED - 1000);  // usun 1000 najstarszych
   return true;
@@ -469,8 +534,15 @@ void drawList() {
   char line[REC_LEN + 1];
   char buf[24];
   uint32_t start = (uint32_t)curPage * SHOWN;
+  File listFile = FFat.open(FILE_PATH, "r");
   for (uint32_t i = 0; i < SHOWN && start + i < cachedCount; i++) {
-    if (!readRecord(start + i, line)) continue;
+    bool ok = false;
+    if (listFile) {
+      listFile.seek((size_t)(cachedCount - 1 - (start + i)) * REC_LEN);
+      ok = listFile.read((uint8_t*)line, REC_LEN) == REC_LEN;
+      line[REC_LEN] = 0;
+    }
+    if (!ok) continue;
     unsigned y, mo, d, h, mi, s, di, p;
     if (sscanf(line, "%4u-%2u-%2u %2u:%2u;%3u;%3u;%3u", &y, &mo, &d, &h, &mi, &s, &di, &p) != 8) continue;
     char c = bpClass(s, di);
@@ -510,6 +582,7 @@ void drawList() {
     gfx->drawFastHLine(x0, y0 + ROW_H - 1, COL_W - 1, 0x2104);
     if (COLS > 1 && x0 > 0) gfx->drawFastVLine(x0 - 1, LIST_Y, ROWS * ROW_H, 0x2104);
   }
+  if (listFile) listFile.close();
 }
 
 // ---------- tryb testowy: przycisk BOOT ----------
@@ -637,7 +710,8 @@ void handleTouch() {
   }
 }
 
-// BOOT: krotkie nacisniecie = obroc ekran (1 <-> 3); plytka restartuje sie, zeby ustawic tez dotyk
+// BOOT: dlugie nacisniecie (>=1,5 s) = obroc ekran (1 <-> 3, z restartem);
+// krotkie = wroc do najnowszych wynikow. Dzieki temu przypadkowe dotkniecie nie restartuje plytki.
 void handleButton() {
   bool down = (digitalRead(BOOT_PIN) == LOW);
   unsigned long now = millis();
@@ -649,19 +723,32 @@ void handleButton() {
   }
   if (!down && btnDown) {
     btnDown = false;
-    if (now - btnSince > 50) flipRotation();
+    unsigned long held = now - btnSince;
+    if (held >= 1500) flipRotation();
+    else if (held > 50) setPage(0);
   }
 }
 
 // Polecenia z Monitora portu: t = sztuczny wynik (test), c = wyczysc cala historie, d = podglad dotyku
+unsigned long clearArmUntil = 0;
+
 void handleSerial() {
   while (Serial.available()) {
     char ch = Serial.read();
     if (ch == 't') {
       addFakeReading();
     } else if (ch == 'c') {
-      clearHistory();
-      printLast(5);
+      if (millis() < clearArmUntil) {          // drugie 'c' w ciagu 5 s kasuje historie
+        clearArmUntil = 0;
+        clearHistory();
+        printLast(5);
+      } else {
+        clearArmUntil = millis() + 5000;
+        Serial.println("Na pewno wyczyscic historie? Wyslij 'c' jeszcze raz w ciagu 5 s.");
+      }
+    } else if (ch == 'r') {
+      prefs.remove("bp_mac");
+      Serial.println("Zapomniano zapamietany cisnieniomierz; nastepne polaczenie zapisze nowy.");
     } else if (ch == 'd') {
       touchDebug = !touchDebug;
       Serial.printf("Podglad wspolrzednych dotyku: %s\n", touchDebug ? "wlaczony" : "wylaczony");
@@ -681,7 +768,7 @@ void handleRoot() {
     if (f) total = (uint32_t)(f.size() / REC_LEN);
   }
   uint32_t n = 100;
-  if (server.hasArg("n")) n = (uint32_t)server.arg("n").toInt();
+  if (server.hasArg("n")) { long v = server.arg("n").toInt(); n = v > 0 ? (uint32_t)v : 0; }
   if (server.hasArg("all")) n = total;
   if (n > total) n = total;
 
@@ -712,8 +799,24 @@ void handleRoot() {
   server.sendContent("");
 }
 
+bool wifiWasConnected = false;
+unsigned long wifiDownSince = 0;
+
 void handleWifi() {
-  if (WiFi.status() == WL_CONNECTED && !webStarted) {
+  bool connected = (WiFi.status() == WL_CONNECTED);
+  if (!connected) {
+    if (wifiWasConnected) { wifiWasConnected = false; wifiDownSince = millis(); }
+    else if (wifiDownSince && millis() - wifiDownSince > 30000) {
+      wifiDownSince = millis();
+      WiFi.reconnect();
+    }
+  } else if (!wifiWasConnected) {
+    wifiWasConnected = true;
+    wifiDownSince = 0;
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");  // czas PL z zmiana czasu
+    if (webStarted) { MDNS.end(); MDNS.begin(HOSTNAME); }       // odswiez mDNS po zmianie IP
+  }
+  if (connected && !webStarted) {
     server.on("/", handleRoot);
     server.begin();
     MDNS.begin(HOSTNAME);
@@ -739,6 +842,12 @@ void handleWifi() {
 class MyCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice d) {
     if (d.haveServiceUUID() && d.isAdvertisingService(bpService)) {
+      // laczymy sie tylko z zapamietanym cisnieniomierzem (pierwsze polaczenie go zapisuje;
+      // reset przez 'r' w Monitorze portu)
+      String knownMac = prefs.getString("bp_mac", "");
+      String mac = d.getAddress().toString().c_str();
+      if (knownMac.length() && knownMac != mac) return;
+      if (!knownMac.length()) prefs.putString("bp_mac", mac);
       Serial.printf("Znaleziono: %s (%s)\n", d.getName().c_str(), d.getAddress().toString().c_str());
       if (target) delete target;
       target = new BLEAdvertisedDevice(d);
@@ -786,7 +895,7 @@ void setup() {
   initTouch();
   delay(800);
 
-  Serial.println("Start...");
+  Serial.printf("Start... wersja %s\n", FW_VERSION);
   fsOk = FFat.begin(true);   // przy pierwszym uruchomieniu formatuje pamiec (kilka sekund)
   if (!fsOk) {
     Serial.println("BLAD: brak partycji FATFS. Ustaw Narzedzia -> Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)");
@@ -806,6 +915,7 @@ void setup() {
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
+  readingQueue = xQueueCreate(10, sizeof(Reading));
   BLEDevice::init("");
   scan = BLEDevice::getScan();
   scan->setAdvertisedDeviceCallbacks(new MyCallbacks());
@@ -857,10 +967,9 @@ void loop() {
   handleWifi();
   handleTouch();
 
-  // nowy wynik z ciśnieniomierza
-  if (hasNew) {
-    hasNew = false;
-    Reading r = pending;
+  // nowe wyniki z ciśnieniomierza (kolejka: obslugujemy wszystkie, nic sie nie nadpisuje)
+  Reading r;
+  while (readingQueue && xQueueReceive(readingQueue, &r, 0) == pdTRUE) {
     if (addReading(r)) {
       Serial.println("Zapisano nowy wynik.");
       listDirty = true;
