@@ -75,6 +75,13 @@ z wynikami bez zmian, więc historia z v1 zostaje. Poprawione:
 - **Mniej otwierania pliku** z wynikami przy zapisie i rysowaniu listy
   (szybciej, mniej zużycia pamięci flash).
 
+## Wersja v2.1
+
+- **Czyszczenie historii przez stronę WWW** — adres `/clear` pokazuje stronę
+  z potwierdzeniem, dopiero przycisk kasuje wszystkie wyniki. Przypadkowe
+  wejście na adres niczego nie usuwa. Strona nie ma hasła, więc każdy
+  w sieci lokalnej może ją otworzyć.
+
 ## Jak uruchomić
 
 - Program: [`bp_monitor_ekran.ino`](bp_monitor_ekran.ino)

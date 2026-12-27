@@ -14,7 +14,7 @@
 #include <math.h>
 #include <time.h>
 
-#define FW_VERSION "v2"
+#define FW_VERSION "v2.1"
 
 // ================= USTAWIENIA =================
 const char* WIFI_SSID = "WPISZ_NAZWE_SIECI";   // siec 2,4 GHz
@@ -799,6 +799,33 @@ void handleRoot() {
   server.sendContent("");
 }
 
+// ---------- czyszczenie historii przez WWW (v2.1) ----------
+// GET /clear pokazuje strone z potwierdzeniem, dopiero POST kasuje historie,
+// zeby przypadkowe wejscie na adres niczego nie usunelo.
+void handleClearConfirm() {
+  String html = "<!DOCTYPE html><html lang=\"pl\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>Wyczysc historie</title></head><body style=\"font-family:sans-serif\">"
+    "<h2>Wyczyscic historie pomiarow?</h2>"
+    "<p>Usunie to wszystkie zapisane wyniki z plytki. Operacji nie da sie cofnac.</p>"
+    "<form method=\"POST\" action=\"/clear\">"
+    "<button type=\"submit\" style=\"font-size:1.2em;padding:0.5em 1em\">Tak, wyczysc</button>"
+    "</form><p><a href=\"/\">Anuluj, wroc do listy wynikow</a></p>"
+    "</body></html>";
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
+void handleClearDo() {
+  clearHistory();
+  String html = "<!DOCTYPE html><html lang=\"pl\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>Historia wyczyszczona</title></head><body style=\"font-family:sans-serif\">"
+    "<h2>Historia wyczyszczona.</h2>"
+    "<p><a href=\"/\">Wroc do listy wynikow</a></p>"
+    "</body></html>";
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
 bool wifiWasConnected = false;
 unsigned long wifiDownSince = 0;
 
@@ -818,6 +845,8 @@ void handleWifi() {
   }
   if (connected && !webStarted) {
     server.on("/", handleRoot);
+    server.on("/clear", HTTP_GET, handleClearConfirm);
+    server.on("/clear", HTTP_POST, handleClearDo);
     server.begin();
     MDNS.begin(HOSTNAME);
 

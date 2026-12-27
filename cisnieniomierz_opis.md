@@ -87,6 +87,7 @@ Na części telefonów z Androidem nazwy `.local` nie działają – wtedy użyj
 - `/` – ostatnie 100 wyników
 - `/?n=500` – ostatnie 500
 - `/?all=1` – wszystkie
+- `/clear` (od v2.1) – strona z potwierdzeniem wyczyszczenia historii; kasuje dopiero przycisk na stronie
 
 Format (czysty tekst, łatwy do skopiowania, np. do Excela):
 
